@@ -1,8 +1,21 @@
 # ANG Vocal Tuner
 
+[Download ANG Vocal Tuner](https://github.com/javelinmaxx/J-SONIC-AngTuner/releases/latest) · [Suite](https://github.com/javelinmaxx/J-SONIC-Processor-Suite) · [Build guide](https://github.com/javelinmaxx/J-SONIC-Processor-Suite/blob/master/docs/BUILDING.md)
+
+Build this project in the suite at `projects/ANG`. The parent checkout provides
+JUCE, shared DSP and UI components, and plugin versions. Run build commands from
+the suite root.
+
+```sh
+git clone --recurse-submodules --shallow-submodules --depth 1 https://github.com/javelinmaxx/J-SONIC-Processor-Suite.git
+cd J-SONIC-Processor-Suite
+cmake -S projects/ANG -B build/ANG -DCMAKE_BUILD_TYPE=Release
+cmake --build build/ANG --config Release --target ANG_VST3
+```
+
 ANG tunes one vocal melody in real time. Insert it on a mono or stereo voice track before doubling, delay or reverb. Both stereo channels share a pitch estimate from the mid signal. Chords, multiple singers and vocals panned in opposite polarity can confuse the tracker.
 
-![ANG showing a key change and pitch correction in cents](../../docs/ui-refresh/ANG.png)
+![ANG showing a key change and pitch correction in cents](https://raw.githubusercontent.com/javelinmaxx/J-SONIC-Processor-Suite/master/docs/ui-refresh/ANG.png)
 
 ## Vibrato preservation
 
