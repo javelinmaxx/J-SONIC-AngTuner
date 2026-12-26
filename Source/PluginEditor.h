@@ -1,4 +1,5 @@
 #pragma once
+#include "../../Shared/CollapsiblePanel.h"
 #include "PluginProcessor.h"
 #include "../../Shared/PresetStrip.h"
 #include "../../Shared/EditorDimming.h"
@@ -18,6 +19,8 @@ public:
     void mouseUp (const juce::MouseEvent&) override;
     void mouseMove (const juce::MouseEvent&) override;
 private:
+    CollapsiblePanel folding;
+    void paintContent (juce::Graphics&);
     void timerCallback() override;
     void updateBank();
     void drawKeyboard (juce::Graphics&);

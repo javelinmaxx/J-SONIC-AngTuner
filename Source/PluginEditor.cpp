@@ -1,5 +1,4 @@
 #include "PluginEditor.h"
-#include "../../Shared/EditorScaling.h"
 
 namespace
 {
@@ -173,7 +172,11 @@ ANGEditor::ANGEditor (ANGProcessor& p) : AudioProcessorEditor (&p), owner (p)
     knobs[14].onValueChange = [this] { updateDetails(); };
     syncDetailLayout();
     updateBank();
-    editorScaling::enable (*this,width,height);
+    folding.enable (*this, p.parameters, width,height,
+    {
+        { "KEY BANKS", {18,180,636,78+keyboardHeight}, 0, 0 },
+        { "FORMANT MORPH", {18,398+keyboardHeight,314,120}, 0, 2, false, true }
+    });
     gpu.attach (*this);
     dimmer.attach (*this,p.parameters,&bypass);
     startTimerHz (30);
@@ -183,13 +186,7 @@ void ANGEditor::syncDetailLayout()
 {
     detailsOpen = owner.benderDetailsOpen.load();
     height = expandedHeight - (detailsOpen ? 0 : 96);
-    if (getWidth() > 0)
-    {
-        const int currentWidth = getWidth();
-        getConstrainer()->setFixedAspectRatio (double (width)/height);
-        setResizeLimits (width/2,height/2,juce::roundToInt (width*1.2),juce::roundToInt (height*1.2));
-        setSize (currentWidth,juce::roundToInt (double (height)*currentWidth/width));
-    }
+    folding.resize (height);
     updateDetails();
 }
 
@@ -202,7 +199,7 @@ void ANGEditor::updateDetails()
         knobs[i].setEnabled (active);
         knobs[i].setAlpha (active ? 1.f : .42f);
     }
-    repaint (editorScaling::repaintArea (*this,width,height,{18,528+keyboardHeight,636,120}));
+    repaint (folding.repaintArea ({18,528+keyboardHeight,636,120}));
 }
 
 void ANGEditor::updateBank()
@@ -223,16 +220,16 @@ void ANGEditor::updateBank()
     highEdge = high;
     selected = current;
     map = notes;
-    reset.setVisible (map.edits != ang::Scale{}.edits);
+    reset.setVisible (folding.open (0) && map.edits != ang::Scale{}.edits);
     targetNote = target;
     for (size_t i = 0; i < banks.size(); ++i)
         banks[i].setToggleState (int (i)==selected,juce::dontSendNotification);
-    repaint (editorScaling::repaintArea (*this,width,height,{20,251,632,keyboardHeight}));
+    repaint (folding.repaintArea ({20,251,632,keyboardHeight}));
 }
 
 juce::Point<float> ANGEditor::localPoint (juce::Point<float> point) const
 {
-    return point.transformedBy (editorScaling::transform (*this,width,height).inverted());
+    return point.transformedBy (folding.scale().inverted());
 }
 
 int ANGEditor::keyAt (juce::Point<float> point) const
@@ -253,6 +250,7 @@ int ANGEditor::keyAt (juce::Point<float> point) const
 
 void ANGEditor::mouseMove (const juce::MouseEvent& event)
 {
+    if (!folding.open (0)) { setMouseCursor (juce::MouseCursor::NormalCursor); return; }
     const auto point = localPoint (event.position);
     const int note = keyAt (point);
     const bool edge = edgeTrack (point) >= 0 || note == lowEdge || note == highEdge;
@@ -277,7 +275,7 @@ void ANGEditor::endEdgeDrag()
 
 void ANGEditor::mouseDown (const juce::MouseEvent& event)
 {
-    if (!event.mods.isLeftButtonDown()) return;
+    if (!folding.open (0) || !event.mods.isLeftButtonDown()) return;
     updateBank();
     const auto point = localPoint (event.position);
     const int track = edgeTrack (point);
@@ -469,21 +467,21 @@ void ANGEditor::timerCallback()
     staleTicks = frame == lastFrame ? std::min (6,staleTicks+1) : 0;
     lastFrame = frame;
     const float hz = owner.engine.detected.load();
-    if (staleTicks >= 6 || hz <= 0) trail.fill (0);
+    if (!folding.open (0) || staleTicks >= 6 || hz <= 0) trail.fill (0);
     else
     {
         std::move (trail.begin()+1,trail.end(),trail.begin());
         const float pitch = 69+12*std::log2 (hz/440)+owner.engine.correction.load()*.01f;
         trail.back() = trail.back() > 0 ? pitch+(trail.back()-pitch)*std::exp (-1.f/(30*.020f)) : pitch;
     }
-    repaint (editorScaling::repaintArea (*this,width,height,{20,285,632,56}));
+    repaint (folding.repaintArea ({20,285,632,56}));
     updateBank();
-    repaint (editorScaling::repaintArea (*this,width,height,{18,86,636,84}));
+    repaint (folding.repaintArea ({18,86,636,84}));
 }
 
 void ANGEditor::resized()
 {
-    const auto scale = editorScaling::transform (*this,width,height);
+    const auto scale = folding.scale();
     const auto place = [&] (juce::Component& item,int x,int y,int w,int h)
     {
         item.setBounds (x,y,w,h);
@@ -508,12 +506,18 @@ void ANGEditor::resized()
         place (knobs[i],cell.getX(),cell.getY(),cell.getWidth(),cell.getHeight());
     }
 
+    folding.layout();
+    reset.setVisible (folding.open (0) && map.edits != ang::Scale{}.edits);
 }
 
 void ANGEditor::paint (juce::Graphics& g)
 {
     g.fillAll (juce::Colour (0xffeaf0f6));
-    g.addTransform (editorScaling::transform (*this,width,height));
+    folding.paint (g, [&] { paintContent (g); });
+}
+
+void ANGEditor::paintContent (juce::Graphics& g)
+{
     const auto text = [&] (const juce::String& label,int x,int y,int w,int h,float size,
                           juce::Colour colour, int alignment = juce::Justification::centredLeft)
     {
@@ -557,7 +561,7 @@ void ANGEditor::paint (juce::Graphics& g)
         g.setColour (juce::Colour (0xffcedae6));
         g.drawRoundedRectangle (rect,9,1);
     }
-    drawKeyboard (g);
+    if (folding.open (0) && g.clipRegionIntersects ({18,180,636,78+keyboardHeight})) drawKeyboard (g);
     text ("KEY BANKS",30,181,220,16,10,blue);
     text ("SOUND",352,271+keyboardHeight,240,16,10,blue);
     text ("PITCH",30,271+keyboardHeight,300,16,10,blue);
