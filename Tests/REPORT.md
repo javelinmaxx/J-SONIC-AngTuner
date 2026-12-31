@@ -2,22 +2,30 @@
 
 Linux x86-64 release build, 48 kHz stereo unless stated otherwise. The processor suite uses synthetic signals and a fixed noise seed. These results describe those inputs. They do not establish accuracy on singers or a ranking against other trackers.
 
-## Harmonic separation and key automation
+## Full-band harmonic separation and key automation
 
-The input combines a 225 Hz fundamental, its second harmonic, harmonics at 7,875 and 9,000 Hz and broadband noise. The key changes after one second without restarting processing. The test uses 5 ms retune, 55% harmonic selectivity and zero formant compensation to isolate translation. Audio runs through the **192 kHz** tuning engine in 128-sample host blocks.
+At 48 kHz the input contains 225 and 450 Hz tones, four higher harmonics, a 12,037.5 Hz whistle midway between harmonics, and seeded broadband noise. The key changes after one second. The 4× engine uses 5 ms Retune, 55% Harmonics and zero formant compensation to isolate pitch translation. Measurements use the last half-second of each bank. The comparison uses the previous engine (32bf87a) with only its 8 kHz ceiling raised to 24 kHz for the same fixture.
 
-| Active bank | Tracked input | Target | Fundamental amplitude at target | 9 kHz amplitude | Amplitude at predicted shifted frequency | Noise residual |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| I · Chromatic | 225.031 Hz | 220 Hz | 0.2452 | 0.02497 | 0.000081 | 5.5% |
-| II · G♯ major | 225.031 Hz | 233.08 Hz | 0.2384 | 0.02504 | 0.000042 | 4.7% |
+| Target F0 | Source | Input amplitude | Source remaining, cutoff change alone | Source remaining, full fix | Amplitude at target, full fix |
+|---|---:|---:|---:|---:|---:|
+| 220 Hz | 7,875 Hz | 0.025 | 0.00348 | 0.000074 | 0.02406 |
+| 220 Hz | 9,000 Hz | 0.025 | 0.00481 | 0.000008 | 0.02426 |
+| 220 Hz | 14,400 Hz | 0.018 | 0.01052 | 0.000016 | 0.01760 |
+| 220 Hz | 18,000 Hz | 0.018 | 0.01609 | 0.000006 | 0.01775 |
+| 233.08 Hz | 7,875 Hz | 0.025 | 0.00347 | 0.000050 | 0.02498 |
+| 233.08 Hz | 9,000 Hz | 0.025 | 0.00486 | 0.000038 | 0.02447 |
+| 233.08 Hz | 14,400 Hz | 0.018 | 0.01047 | 0.000014 | 0.01784 |
+| 233.08 Hz | 18,000 Hz | 0.018 | 0.01620 | 0.000028 | 0.01729 |
 
-Input amplitudes were 0.25 and 0.025 for the fundamental and 40th partial. The residual is the RMS magnitude of the difference from the delayed input divided by the input RMS, measured at 40 Hz intervals from 1,100 to 3,980 Hz. The measurement uses the final 500 ms of each bank and a Hann window. This region contains noise between the test tones. The 7,875 Hz tone shifted down to 7,700 Hz (0.0101 versus 0.0034 remaining at the source). On the upward shift its destination exceeded 8 kHz, so the source stayed at 0.0250 with only 0.00012 at the predicted destination.
+The 35th harmonic crosses 8 kHz on the upward shift. The whistle remains within 0.001 of its original 0.012 amplitude in both directions. In the 10–12.9 kHz noise band, excluding a 150 Hz radius around the whistle, RMS difference from the latency-matched input fell from 14.4% to 8.9% for the downward shift and from 7.8% to 0.8% for the upward shift. The test samples the Hann-windowed spectra at 40 Hz intervals. Noise residuals in the 1.1–4 kHz band were 2.2% and 3.5%.
+
+The previous host-rate fractional delay left a phase error between the reference and the subtracted partial. Exact padding before downsampling preserved the 2,109-sample latency at 48 kHz. With a +12 semitone shift at 44.1, 48 and 96 kHz, in-band tones retained at least 0.0199 of 0.020 input amplitude. A tone whose destination exceeded host Nyquist stayed at its original pitch. Amplitude at the predicted alias frequency was below 0.00000003. These synthetic checks measure tone placement and cancellation, not perceptual transparency.
 
 ## Other checks
 
 - The embedded neural tracker measured 82, 110, 220, 440 and 880 Hz sine waves within 1%. Period refinement was within 0.2%.
 - Low and high morph applied to synthetic vowels increased amplitude at the expected 2,112 Hz and 1,320 Hz partials by factors of 3.99 and 3.24. With a 142 Hz vowel tuned down to 130.81 Hz, formant compensation increased the 13th-to-12th harmonic amplitude ratio from 0.83 to 1.20.
-- On a 140-sample synthetic strike over a vowel, full protection reduced summed absolute error against the delayed input from 21.80 to 0.029 with Phase off. Turning Phase on produced an independent change in the attack.
+- On a 140-sample synthetic strike over a vowel, full protection reduced summed absolute error against the delayed input from 24.67 to 0.027 with Phase off. Turning Phase on produced an independent change in the attack.
 - Bypass placed an impulse exactly at sample 2,109. Real-time and offline stability tests passed at 44.1, 48 and 96 kHz, including variable blocks, overload, non-finite samples, recovery, state and all 12 factory sounds.
 - Linux VST3 and Standalone builds succeeded. Software and OpenGL editor smoke tests passed on a virtual display at 50% and 120%. macOS AU, Logic and Windows validation remain untested.
 
@@ -50,26 +58,26 @@ Total CPU fell by 42% and mean callback time fell by 75%. The new 99th percentil
 
 ## Public solo vocal recordings
 
-Ten solo excerpts from [VocalSet](https://doi.org/10.5281/zenodo.1442513) by Julia Wilkins, Prem Seetharaman, Alison Sevier and Bryan Pardo, accessed through the [CC BY 4.0 mirror](https://huggingface.co/datasets/Bill13579/vocalset-mirror). The number after v identifies the train row. These are isolated voice samples without an added effects chain. Room acoustics were not independently measured. The [listening files](Audio/) include the ten dry vocals and 200 aligned ANG renders.
+Ten solo excerpts from [VocalSet](https://doi.org/10.5281/zenodo.1442513) by Julia Wilkins, Prem Seetharaman, Alison Sevier and Bryan Pardo, accessed through the [CC BY 4.0 mirror](https://huggingface.co/datasets/Bill13579/vocalset-mirror). The number after v identifies the train row. These are isolated voice samples without an added effects chain. Room acoustics were not independently measured. The [listening files](Audio/) include the ten dry vocals and 200 aligned renders of earlier revisions.
 
-ANG rendered each recording offline with fixed 35 ms Retune and chromatic settings, 48 kHz mono, 256 samples per block. All outputs were finite and adding silence after each clip left the plot position unchanged. The editor snapshot test checks that plotted pixels persist while the live target clears.
+The full-band engine rendered the dry recordings again at 35 ms Retune and chromatic settings, 48 kHz mono, 256 samples per block. All outputs were finite and adding silence after each clip left the plot position unchanged. The editor snapshot test checks that plotted pixels persist while the live target clears.
 
 | Clip | Seconds | Paired frames | Dry cents | Tuned cents | Peak dBFS |
 |---|---:|---:|---:|---:|---:|
-| v0-belt | 7.28 | 80% | 23.3 | 14.4 | -7.6 |
-| v65-vocal_fry | 8.17 | 24% | 27.3 | 19.3 | -35.5 |
-| v160-slow_piano | 12.63 | 89% | 25.4 | 24.5 | -12.8 |
-| v410-slow_forte | 8.92 | 88% | 26.3 | 20.7 | -10.8 |
-| v560-breathy | 6.43 | 81% | 23.2 | 5.1 | -44.2 |
-| v700-vibrato | 6.91 | 84% | 24.7 | 22.4 | -16.1 |
-| v1020-fast_forte | 4.15 | 75% | 23.4 | 16.8 | -10.7 |
-| v1250-straight | 12.43 | 89% | 31.0 | 6.3 | -10.3 |
-| v1400-fast_piano | 4.94 | 80% | 23.4 | 17.7 | -8.8 |
-| v1700-forte | 9.52 | 35% | 22.1 | 13.6 | -19.4 |
+| v0-belt | 7.28 | 80% | 23.3 | 13.7 | -7.8 |
+| v65-vocal_fry | 8.17 | 28% | 26.8 | 17.5 | -35.5 |
+| v160-slow_piano | 12.63 | 89% | 25.4 | 24.2 | -12.5 |
+| v410-slow_forte | 8.92 | 88% | 26.3 | 20.5 | -10.7 |
+| v560-breathy | 6.43 | 81% | 23.2 | 5.1 | -43.3 |
+| v700-vibrato | 6.91 | 83% | 24.7 | 22.6 | -16.9 |
+| v1020-fast_forte | 4.15 | 75% | 23.4 | 16.6 | -10.6 |
+| v1250-straight | 12.43 | 89% | 31.0 | 6.1 | -10.2 |
+| v1400-fast_piano | 4.94 | 80% | 23.4 | 17.9 | -9.0 |
+| v1700-forte | 9.52 | 35% | 21.9 | 14.5 | -19.3 |
 
 Cents are the median absolute distance to the nearest equal-tempered semitone, A4 = 440 Hz. The independent autocorrelation measurement uses 60 ms frames every 20 ms after removing 2,109 samples of latency. Paired frames passed the energy and periodicity thresholds on both signals. The metric improved in all ten clips, most on straight singing and least on slow piano. Coverage was low on vocal fry and forte. The metric cannot identify a wrong but in-tune note, judge artifacts or distinguish intentional expression from pitch errors.
 
-To reproduce, download the listed train rows from the mirror, converting each audio file with `ffmpeg -i input.wav -ar 48000 -ac 1 -f f32le clip.raw`. Run `ANGTests --vocals *.raw`, then `python3 vocal_metrics.py *.raw` with NumPy and SciPy installed.
+To reproduce, use the dry files in `Tests/Audio`, converting each with `ffmpeg -i input.wav -ar 48000 -ac 1 -f f32le clip.raw`. Run `ANGTests --vocals *.raw`, then `python3 vocal_metrics.py *.raw` with NumPy and SciPy installed.
 
 ## Automatic PID and Bender morph
 

@@ -106,7 +106,7 @@ private:
     static constexpr int chunk = 512;
     using Oversampling = juce::dsp::Oversampling<float>;
     std::unique_ptr<Oversampling> oversampling;
-    size_t referencePos = 0;
+    size_t referencePos = 0, synthesisPos = 0;
     struct Channel
     {
         std::vector<float> dry, ola, reference;
@@ -136,6 +136,9 @@ private:
     std::vector<float> benderGain;
     float previousSpacing = 0;
     std::vector<float> trail, nextTrail, mask;
+    std::vector<int> harmonicOrder;
+    float peakCentre (size_t) const;
+    float refineSpacing (float, int) const;
     void separate (int, float, float);
     void frame (int count, const Settings&);
     void analysePhase (float depth);

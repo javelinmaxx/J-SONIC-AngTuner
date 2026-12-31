@@ -65,7 +65,7 @@ constexpr Control controls[] {
     {"bandwidth","WIDTH"," %","Turn left to sharpen resonance peaks or right to broaden them."},
     {"glottal","SOURCE"," %","Changes glottal spectral roll-off and the strength of the first harmonic."},
     {"registerFollow","REGISTER"," %","Reduces low resonance movement as sung pitch rises."},
-    {"breath","BREATH"," %","Cuts or lifts existing breath noise below 8 kHz during voiced passages."},
+    {"breath","BREATH"," %","Cuts or lifts existing breath noise across the upper spectrum during voiced passages."},
     {"levelMatch","MATCH"," %","Compensates for Bender changes in weighted harmonic energy."},
     {"vibrato","VIBRATO"," %","Preserves repeating pitch movement while correcting the centre of sustained notes."},
 

@@ -60,7 +60,7 @@ Set the root and scale under each of the four numbered buttons. Edit an inactive
 
 ## Consonants and articulation
 
-- **Harmonics** raises the narrowness and persistence required for a spectral peak to be tuned. Raise it to reduce tuning of breaths and consonants. Lower it if fast runs or vibrato lose tone. At every setting, frequencies at and above 8 kHz stay on the delayed dry path. Tuning tapers off over the final three FFT bins below 8 kHz. If a shift would move a partial above the ceiling, ANG leaves it at its original pitch. The mask is an estimate, so a sustained whistle may be treated as tonal.
+- **Harmonics** raises the narrowness and persistence required for a spectral peak to be tuned. Raise it to reduce tuning of breaths and consonants. Lower it if fast runs or vibrato lose tone. Harmonics can now move through 8 kHz in either direction, up to half the host sample rate. ANG keeps the original partial if its destination is outside that range. A sustained whistle near a voice harmonic can still be classified as tonal.
 - **Transient** uses Kuo's spectral onset detector to reduce pitch and formant changes during attacks.
 - **Phase** uses Xuan's 24-band phase interpolation to align partials near an attack. Set this independently of transient protection.
 - **Formants** controls how much of the original spectral envelope is retained during tuning. At zero the envelope moves with pitch. At 100% ANG estimates and compensates for that movement.
@@ -89,7 +89,7 @@ Existing presets and saved states store note numbers. Check previously recorded 
 | Width | Negative settings sharpen envelope peaks. Positive settings broaden them by blending adjacent envelope samples. Zero keeps the original width treatment. |
 | Source | Changes the glottal spectral slope using a variable low-pass corner and adjusts the fundamental relative to upper harmonics. Reduce it to isolate the resonance changes. |
 | Register | Gradually protects low resonances as the input rises from 250 to 750 Hz. At maximum it leaves the lowest region unchanged above 750 Hz. |
-| Breath | Adjusts the existing nonharmonic component during voiced frames. The effect fades in from 1.2 to 3 kHz and tapers out below 8 kHz. Full Bender allows approximately ±6 dB. |
+| Breath | Adjusts the existing nonharmonic component during voiced frames. The effect fades in from 1.2 to 3 kHz and continues to the host band edge. Full Bender allows approximately ±6 dB. |
 | Match | Smooths a stereo-linked estimate of the harmonic energy change over 45 ms and compensates by up to about ±6 dB. The reference includes your other formant settings. Breath remains independent. This is an energy estimate, not a LUFS meter. |
 
 ### Research and model limits
@@ -110,7 +110,13 @@ These are speech group averages with substantial vowel dependence. They cannot p
 
 The stereo tuning engine runs at **4× the host rate** using two FIR half-band stages. The tracker resamples a filtered mid signal to the 16 kHz input expected by [CREPE Tiny](https://github.com/marl/crepe). A normalized periodicity estimator with parabolic interpolation refines the pitch on each hop. The neural pitch prior helps resolve ambiguous periods. Two worker threads split the heaviest neural layers during real-time playback. ANG checks each result 22 ms after submitting the analysis window. When a result arrives late, periodicity tracking continues on its own. Offline bounces compute the same model synchronously and apply its results at the same sample positions. All inference runs locally.
 
-At 48 kHz, ANG analyses an 8,192-sample Hann window at 192 kHz with a 1,024-sample hop. For each narrow spectral peak, ANG predicts its previous position using harmonic order and the change in fundamental frequency. It allows one bin of drift around that prediction. Peaks between expected harmonics receive less correction, especially at high Harmonics settings. Tracking history resets on unvoiced frames and fundamental jumps of at least 12% of the current frequency. The linked mask controls phase alignment, harmonic translation and envelope shaping. Only the correction signal is downsampled and added to a delayed copy of the original vocal. This keeps unprocessed noise out of the resynthesis path.
+At 48 kHz, ANG analyses an 8,192-sample Hann window at 192 kHz with a 1,024-sample hop. The 23.44 Hz FFT spacing is unchanged. ANG interpolates peak positions between bins and uses nearby peaks from the first twelve harmonic orders to refine the tracked fundamental. This limits how much small pitch errors accumulate at high orders.
+
+Each candidate peak must be narrow, persist over successive frames and lie close to the harmonic grid. ANG projects a peak back to the previous frame using the change in fundamental and allows one bin of drift. The acceptance range stays below half a harmonic spacing even at high frequencies. Tracking history resets on unvoiced frames and fundamental jumps of at least 12% of the current frequency.
+
+ANG assigns a peak and its neighboring bins the same harmonic order and phase advance. A four-tap cubic interpolator moves this group by a fractional bin. Both channels use the same assignments. A three-bin taper at the host Nyquist frequency protects the band edge. ANG pads the correction at 4× before downsampling, keeping the subtracted harmonics aligned with the delayed recording even at high frequencies. Unselected noise remains on the dry path unless Bender’s Breath control changes its level.
+
+The design draws on [Laroche and Dolson’s peak-region pitch shifting](https://www.ee.columbia.edu/~dpwe/papers/LaroD99-pvoc.pdf), the [SMS harmonic tracker](https://github.com/MTG/sms-tools/blob/master/smstools/models/harmonicModel.py) and [Rubber Band’s discussion of phase coherence](https://breakfastquay.com/rubberband/technical.html).
 
 At 48 kHz the host is told about **2,109 samples (43.94 ms)** of processing latency, including the rate converters. The DAW can compensate during playback. Live singers will hear the delay if they monitor through the plugin. Use direct monitoring when recording if that is distracting.
 

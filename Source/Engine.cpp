@@ -130,7 +130,7 @@ int Engine::prepare (double sampleRate, bool threaded)
     oversampling = std::make_unique<Oversampling> (2,2,Oversampling::filterHalfBandFIREquiripple,true,true);
     oversampling->initProcessing (chunk);
     oversampling->reset();
-    referencePos = 0;
+    referencePos = synthesisPos = 0;
     rate = float (sampleRate)*4;
     const int order = std::clamp (int (std::round (std::log2 (rate * .043))), 11, 16);
     n = 1 << order;
@@ -155,16 +155,24 @@ int Engine::prepare (double sampleRate, bool threaded)
     delta = rotation = protection = 0;
     detected = correction = guard = 0;
     target = locked = -1;
-    const int latency = n/4 + juce::roundToInt (oversampling->getLatencyInSamples());
+    // JUCE's host-rate Thiran delay aligns low frequencies but changes phase
+    // near Nyquist. The FIR latency lies on the 4x grid, so pad the synthesis
+    // ring by exact samples instead. Keep the same host latency for recall.
+    const int converterLatency = juce::roundToInt (oversampling->getLatencyInSamples());
+    oversampling->setUsingIntegerLatency (false);
+    const int padding = converterLatency*4 - juce::roundToInt (4*oversampling->getLatencyInSamples());
+    jassert (padding >= 0 && padding < 8);
+    const int latency = n/4 + converterLatency;
     previousSpacing = 0;
     trail.assign (size_t (n),0);
     nextTrail.resize (size_t (n));
     mask.resize (size_t (n));
+    harmonicOrder.resize (size_t (n/8+1));
     for (auto& c : channels)
     {
         c.reference.assign (size_t (latency),0);
         c.dry.assign (size_t (n), 0);
-        c.ola.assign (size_t (n), 0);
+        c.ola.assign (size_t (n+padding), 0);
         c.bins.resize (size_t (n));
         c.shifted.resize (size_t (n));
     }
@@ -223,8 +231,8 @@ void Engine::process (juce::AudioBuffer<float>& audio, const Settings& s)
                 auto& x = up.getChannelPointer (size_t (ch))[i];
                 mid += x;
                 c.dry[index] = x;
-                x = c.ola[index];
-                c.ola[index] = 0;
+                x = c.ola[synthesisPos];
+                c.ola[synthesisPos] = 0;
             }
             mid /= float (count);
             tracker.push (mid);
@@ -233,6 +241,7 @@ void Engine::process (juce::AudioBuffer<float>& audio, const Settings& s)
             else if (onsetAge < n) ++onsetAge;
             wasOnset = hit;
             if (++pos == n) pos = 0;
+            if (++synthesisPos == channels[0].ola.size()) synthesisPos = 0;
             if (--remaining == 0) { frame (count, s); remaining = hop; }
         }
         oversampling->processSamplesDown (block);
@@ -248,12 +257,47 @@ void Engine::process (juce::AudioBuffer<float>& audio, const Settings& s)
     }
 }
 
+// Three-bin interpolation for a Hann-windowed partial.
+float Engine::peakCentre (size_t k) const
+{
+    return float (k) + 2*(magnitudes[k+1]-magnitudes[k-1])
+        / (magnitudes[k-1]+2*magnitudes[k]+magnitudes[k+1]+1.e-20f);
+}
+
+// A small F0 bias becomes an audible error when multiplied by a high order.
+// Fit the grid to nearby low partials, keeping the tracker's octave decision.
+// Bound the influence of a loud formant and reject neighbourhoods dominated
+// by noise or by another partial.
+float Engine::refineSpacing (float spacing, int top) const
+{
+    if (spacing < 3) return spacing;
+    float total = 0, error = 0;
+    for (int h = 1; h <= 12; ++h)
+    {
+        const float predicted = spacing*float (h);
+        const int bin = juce::roundToInt (predicted);
+        if (bin+4 >= top) break;
+        size_t k = size_t (bin);
+        if (magnitudes[k-1] > magnitudes[k]) --k;
+        else if (magnitudes[k+1] > magnitudes[k]) ++k;
+        const float peak = magnitudes[k];
+        if (peak <= 1.e-8f || peak < magnitudes[k-1] || peak < magnitudes[k+1]) continue;
+        const float distance = peakCentre (k)-predicted;
+        const float limit = std::min (.22f*spacing, .45f+.005f*predicted);
+        const float contrast = fade (1-(magnitudes[k-2]+magnitudes[k+2])/peak);
+        const float weight = peak*float (h)*contrast*fade (1-std::abs (distance)/limit);
+        error += weight*distance/float (h);
+        total += weight;
+    }
+    return spacing + error/(total+1.e-12f);
+}
+
 // A ridge must be both narrow across frequency and persistent across time.
 // Project each ridge back to the previous F0 grid, allowing one bin
 // of residual drift. Do not carry history through silence or large jumps.
 void Engine::separate (int top, float spacing, float selectivity)
 {
-    std::fill (mask.begin(),mask.end(),0.f);
+    std::fill_n (mask.begin(),top+1,0.f);
     std::fill (nextTrail.begin(),nextTrail.end(),0.f);
     const bool continuous = spacing > 0 && std::abs (previousSpacing-spacing) < .12f*spacing;
     const float movement = continuous ? spacing-previousSpacing : 0;
@@ -276,15 +320,16 @@ void Engine::separate (int top, float spacing, float selectivity)
         const float contrast = peak / (sides+floor);
         const float narrow = fade ((contrast - 1.3f - 2.f*selectivity)/(1.f+selectivity));
         if (narrow <= 0) continue;
-        // Interpolate the peak of a Hann-windowed tone between FFT bins.
-        const float centre = float (i) + 2*(magnitudes[k+1]-magnitudes[k-1])
-            / (magnitudes[k-1]+2*peak+magnitudes[k+1]);
+        const float centre = peakCentre (k);
         const int order = juce::roundToInt (centre/spacing);
         if (order < 1) continue;
         const float distance = std::abs (centre-float (order)*spacing);
         // Soften the grid for low fundamentals and pitch estimation error.
-        const float tolerance = std::max (.65f, .10f*spacing + .002f*centre);
-        const float agreement = 1-fade ((distance-tolerance)/std::max (.7f,.32f*spacing));
+        // Never widen the tolerance to half the harmonic spacing at high
+        // orders: that would classify any narrow whistle as a harmonic.
+        const float tolerance = std::min (.23f*spacing, std::max (.55f,.09f*spacing+.001f*centre));
+        const float agreement = 1-fade ((distance-tolerance)/(.46f*spacing-tolerance));
+        if (agreement <= 0) continue;
         const int prior = juce::roundToInt (centre-float (order)*movement);
         float history = 0;
         if (continuous && prior > 0 && prior < top)
@@ -292,13 +337,22 @@ void Engine::separate (int top, float spacing, float selectivity)
             const auto j = size_t (prior);
             history = std::max ({trail[j-1],trail[j],trail[j+1]});
         }
-        nextTrail[k] = std::min (8.f,history+1)*narrow;
+        nextTrail[k] = std::min (8.f,history+1)*narrow*agreement;
         const float persistent = fade ((nextTrail[k] - 1.f - 2.f*selectivity)/(1.f+3.f*selectivity));
-        for (int j = -2; j <= 2; ++j)
+        if (persistent <= 0) continue;
+        // Translate a peak and its Hann main lobe with one phase advance.
+        // Competing peaks cannot double-count bins on a shared skirt.
+        for (int j = std::max (1,i-2); j <= std::min (top-1,i+2); ++j)
         {
-            const size_t bin = size_t (i+j);
+            const size_t bin = size_t (j);
             const float local = fade (magnitudes[bin]/(sides+floor));
-            mask[bin] = std::max (mask[bin], persistent*local*(1-(.5f+.5f*selectivity)*(1-agreement)));
+            const float region = fade ((2.5f-std::abs (float (j)-centre))/.8f);
+            const float weight = persistent*local*region*agreement;
+            if (weight > mask[bin])
+            {
+                mask[bin] = weight;
+                harmonicOrder[bin] = order;
+            }
         }
     }
     trail.swap (nextTrail);
@@ -348,7 +402,37 @@ void Engine::analysePhase (float depth)
 void Engine::frame (int count, const Settings& s)
 {
     const int half = n/8; // Original Nyquist, independent of the separation mask.
-    const float hz = tracker.estimate();
+    const float estimate = tracker.estimate();
+    // Two real signals share one complex FFT. Recover their positive
+    // spectra using conjugate symmetry before applying linked processing.
+    auto& left = channels[0];
+    auto& right = channels[1];
+    for (int i = 0; i < n; ++i)
+    {
+        const auto j = size_t ((pos+i)&(n-1));
+        scratch[size_t (i)] = Complex (left.dry[j],count == 2 ? right.dry[j] : 0.f)*window[size_t (i)];
+    }
+    fft->perform (scratch.data(),left.bins.data(),false);
+    if (count == 2)
+        for (int i = 0; i <= half+5; ++i)
+        {
+            const auto k = size_t (i);
+            const auto x = left.bins[k], y = std::conj (left.bins[size_t ((n-i)&(n-1))]);
+            left.bins[k] = (x+y)*.5f;
+            right.bins[k] = (x-y)*Complex (0,-.5f);
+        }
+    // One linked spectral envelope keeps the stereo image intact. Integrate
+    // energy over roughly one harmonic spacing to suppress individual partials.
+    energy[0] = 0;
+    for (int i = 0; i <= half+5; ++i)
+    {
+        const auto k = size_t (i);
+        const float power = std::norm (channels[0].bins[k]) + (count == 2 ? std::norm (channels[1].bins[k]) : 0.f);
+        magnitudes[k] = std::sqrt (power);
+        energy[k+1] = energy[k]+power;
+    }
+    const float step = rate/float (n);
+    const float hz = refineSpacing (estimate/step,half)*step;
     const float midi = hz > 0 ? 69 + 12*std::log2 (hz/440) : 0;
     detected = hz;
     const int goal = hz > 0 ? s.nearest (midi,locked) : -1;
@@ -403,7 +487,6 @@ void Engine::frame (int count, const Settings& s)
     // Reuse the formant resampler. Only nonzero morph needs a tilt curve.
     const float gender = s.gender*.01f;
     const float formant = std::exp2 ((s.formantShift + morph (midi,s) + delta*(1-s.preserve*.01f))/12);
-    const float step = rate/float (n);
     const float shift = hz*(ratio-1)/step;
     const float phaseHz = hz*(phaseRatio*std::exp2 (s.pitchShift/12)-1);
     rotation = std::remainder (rotation + 2*pi*phaseHz*seconds,2*pi);
@@ -412,34 +495,6 @@ void Engine::frame (int count, const Settings& s)
     else protection *= std::exp (-seconds/.024f);
     guard = protection*s.transient*.01f;
     const float blend = fade ((tracker.periodicity-.58f)/.24f)*(1-guard.load());
-    // Two real signals share one complex FFT. Recover their positive
-    // spectra using conjugate symmetry before applying linked processing.
-    auto& left = channels[0];
-    auto& right = channels[1];
-    for (int i = 0; i < n; ++i)
-    {
-        const auto j = size_t ((pos+i)&(n-1));
-        scratch[size_t (i)] = Complex (left.dry[j],count == 2 ? right.dry[j] : 0.f)*window[size_t (i)];
-    }
-    fft->perform (scratch.data(),left.bins.data(),false);
-    if (count == 2)
-        for (int i = 0; i <= half+5; ++i)
-        {
-            const auto k = size_t (i);
-            const auto x = left.bins[k], y = std::conj (left.bins[size_t ((n-i)&(n-1))]);
-            left.bins[k] = (x+y)*.5f;
-            right.bins[k] = (x-y)*Complex (0,-.5f);
-        }
-    // One linked spectral envelope keeps the stereo image intact. Integrate
-    // energy over roughly one harmonic spacing to suppress individual partials.
-    energy[0] = 0;
-    for (int i = 0; i <= half+5; ++i)
-    {
-        const auto k = size_t (i);
-        const float power = std::norm (channels[0].bins[k]) + (count == 2 ? std::norm (channels[1].bins[k]) : 0.f);
-        magnitudes[k] = std::sqrt (power);
-        energy[k+1] = energy[k]+power;
-    }
     separate (half,hz/step,s.separation*.01f);
     analysePhase (s.phase);
     const int radius = std::max (3, int (.65f*hz/step));
@@ -448,11 +503,11 @@ void Engine::frame (int count, const Settings& s)
             - energy[size_t (std::max (0,i-radius))] + 1.e-7f*energy[size_t (half+1)] + 1.e-12f);
     for (int ch = 0; ch < count; ++ch)
         std::fill (channels[size_t (ch)].shifted.begin(),channels[size_t (ch)].shifted.end(),Complex {});
-    // Leave the upper band on the delayed dry path. Taper over three
-    // bins below the ceiling to contain the synthesis window's main lobe.
-    const auto tuningWeight = [step] (int bin)
+    // Bound the correction to the host passband, not the 4x FFT Nyquist.
+    // The outer three bins leave room for the fractional shift kernel.
+    const auto tuningWeight = [half] (float bin)
     {
-        return fade ((8000.f-float (bin)*step)/(3*step));
+        return fade ((float (half)-bin)/3.f);
     };
     const auto sampleEnvelope = [&] (float bin)
     {
@@ -472,7 +527,7 @@ void Engine::frame (int count, const Settings& s)
         const float knee = std::max (hz*ratio,80.f);
         breathGain = blend*(std::exp2 (depth*s.breath*.01f)-1);
         float before = 0, after = 0;
-        for (int i = 1; i < half && float (i)*step < 8000; ++i)
+        for (int i = 1; i < half; ++i)
         {
             const auto k = size_t (i);
             if (mask[k] <= 0) continue;
@@ -498,7 +553,7 @@ void Engine::frame (int count, const Settings& s)
             const float colourGain = std::clamp (desired/envelope[k]*roll*std::exp2 (-.45f*voice*h1),.25f,4.f);
             benderGain[k] = colourGain;
             const float base = std::clamp (sampleEnvelope (source)/envelope[k],.25f,4.f);
-            const float weight = mask[k]*tuningWeight (i)*fade ((8000-f)/(3*step));
+            const float weight = mask[k]*tuningWeight (float (i))*tuningWeight (f/step);
             const float power = magnitudes[k]*magnitudes[k]*weight*f*f/(f*f+40000);
             before += power*base*base;
             after += power*colourGain*colourGain;
@@ -509,14 +564,16 @@ void Engine::frame (int count, const Settings& s)
     else matchGain = 1;
     int last = -1, offset = 0;
     Complex phasor {};
+    std::array<float,4> kernel {};
+    float fraction = 0;
     for (int i = 0; i <= half; ++i)
     {
         const auto k = size_t (i);
         const float frequency = float (i)*step;
-        const float harmonicWeight = mask[k]*tuningWeight (i);
-        if (std::abs (breathGain) > 0 && frequency > 1200 && frequency < 8000)
+        const float harmonicWeight = mask[k]*tuningWeight (float (i));
+        if (std::abs (breathGain) > 0 && frequency > 1200)
         {
-            const float noiseGain = breathGain*(1-mask[k])*tuningWeight (i)*fade ((frequency-1200)/1800);
+            const float noiseGain = breathGain*(1-mask[k])*tuningWeight (float (i))*fade ((frequency-1200)/1800);
             for (int ch = 0; ch < count; ++ch)
             {
                 auto& c = channels[size_t (ch)];
@@ -524,22 +581,28 @@ void Engine::frame (int count, const Settings& s)
             }
         }
         if (harmonicWeight <= 0) continue;
-        const int harmonic = hz > 0 ? juce::roundToInt (frequency/hz) : 0;
+        const int harmonic = harmonicOrder[k];
         if (harmonic != last)
         {
-            // Translate each group of bins together. Fractional pitch is
-            // carried by the phase advance, referenced to the window centre.
-            offset = juce::roundToInt (shift*float (harmonic));
-            phasor = std::polar (1.f, rotation*float (harmonic) - pi*float (offset));
+            // Cubic Lagrange interpolation handles fractional-bin motion.
+            // Alternate signs reference the phase to the window centre;
+            // adjacent offsets then meet continuously at integer crossings.
+            const float displacement = shift*float (harmonic);
+            offset = int (std::floor (displacement));
+            fraction = displacement-float (offset);
+            const float t = fraction;
+            kernel = { t*(1-t)*(2-t)/6, (1+t)*(1-t)*(2-t)/2,
+                      -(1+t)*t*(2-t)/2, -(1+t)*t*(1-t)/6 };
+            phasor = std::polar (1.f, rotation*float (harmonic));
+            if (offset % 2 != 0) phasor = -phasor;
             last = harmonic;
         }
         const int dest = i + offset;
         float tuned = 0, colour = 1;
-        if (harmonic && dest > 0 && dest < half && harmonicWeight > 0 && blend > 0)
+        if (dest > 0 && dest < half && blend > 0)
         {
-            // If the destination crosses the ceiling, retain the original
-            // partial instead of subtracting it without a replacement.
-            tuned = blend*harmonicWeight*tuningWeight (dest);
+            // Subtract only what can be reinserted below host Nyquist.
+            tuned = blend*harmonicWeight*tuningWeight (float (dest)+fraction);
             colour = bending ? benderGain[k]*(1+(matchGain-1)*s.levelMatch*.01f)
                              : sampleEnvelope (float (i)*ratio/formant)/envelope[k];
             colour = std::clamp (colour,.25f,4.f);
@@ -553,7 +616,15 @@ void Engine::frame (int count, const Settings& s)
             // Subtract the original harmonic only. Noise remains in the
             // latency-matched host-rate reference, even between harmonics.
             c.shifted[k] += (value-c.bins[k])*harmonicWeight - value*tuned;
-            if (tuned > 0) c.shifted[size_t (dest)] += value*phasor*(tuned*colour);
+            if (tuned > 0)
+            {
+                const auto shifted = value*phasor*(tuned*colour);
+                for (int tap = 0; tap < 4; ++tap)
+                {
+                    const int out = dest+tap-1;
+                    if (out > 0 && out < half) c.shifted[size_t (out)] += shifted*kernel[size_t (tap)];
+                }
+            }
         }
     }
     for (int i = 1; i <= half; ++i)
@@ -564,12 +635,15 @@ void Engine::frame (int count, const Settings& s)
         left.shifted[k] += r;
     }
     fft->perform (left.shifted.data(),scratch.data(),true);
+    // Leave the oldest padding samples untouched until the next read.
+    const auto ringSize = left.ola.size();
+    size_t j = (synthesisPos + ringSize - size_t (n)) % ringSize;
     for (int i = 0; i < n; ++i)
     {
-        const auto j = size_t ((pos+i)&(n-1));
         const auto value = scratch[size_t (i)]*(window[size_t (i)]/3);
         left.ola[j] += value.real();
         if (count == 2) right.ola[j] += value.imag();
+        if (++j == ringSize) j = 0;
     }
 }
 }

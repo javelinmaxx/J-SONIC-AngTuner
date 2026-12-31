@@ -32,7 +32,23 @@ struct RidgeTest
         if (engine.mask[160] < .99f) return false;
         frame (0,160);
         frame (10,160);
-        return engine.mask[160] < 1.e-6f;
+        if (engine.mask[160] >= 1.e-6f) return false;
+
+        // At a low F0 the right skirt of a peak can cross the midpoint
+        // between harmonics. All of it must follow the peak's phase.
+        std::fill (engine.magnitudes.begin(),engine.magnitudes.end(),0.f);
+        engine.magnitudes[95] = .3f;
+        engine.magnitudes[96] = 1;
+        engine.magnitudes[97] = .8f;
+        engine.magnitudes[98] = .1f;
+        for (int i = 0; i < 9; ++i) engine.separate (256,3,.55f);
+        if (engine.mask[98] < .8f || engine.harmonicOrder[98] != 32) return false;
+
+        // High order alone must not make the entire interval eligible.
+        std::fill (engine.magnitudes.begin(),engine.magnitudes.end(),0.f);
+        engine.magnitudes[800] = engine.magnitudes[818] = 1;
+        for (int i = 0; i < 9; ++i) engine.separate (1024,4,.55f);
+        return engine.mask[800] > .99f && engine.mask[818] < 1.e-6f;
     }
 };
 }
@@ -50,11 +66,11 @@ void set (ANGProcessor& p, const char* id, float value)
     param->setValueNotifyingHost (param->convertTo0to1 (value));
 }
 
-double level (const std::vector<float>& x, double hz)
+double level (const std::vector<float>& x, double hz, double rate = 48000)
 {
     std::complex<double> sum {};
     for (size_t i = x.size()/2; i < x.size(); ++i)
-        sum += double (x[i])*std::polar (1.,-juce::MathConstants<double>::twoPi*hz*double (i)/48000);
+        sum += double (x[i])*std::polar (1.,-juce::MathConstants<double>::twoPi*hz*double (i)/rate);
     return 4*std::abs (sum)/double (x.size());
 }
 
@@ -82,7 +98,9 @@ void tuning (ANGProcessor& p)
             {
                 const double angle = juce::MathConstants<double>::twoPi*(b*128+i)/48000;
                 const float x = float (.25*std::sin (225*angle) + .06*std::sin (450*angle)
-                                       + .025*std::sin (7875*angle) + .025*std::sin (9000*angle)) + .024f*(noise.nextFloat()-.5f);
+                                       + .025*std::sin (7875*angle) + .025*std::sin (9000*angle)
+                                       + .018*std::sin (14400*angle) + .018*std::sin (18000*angle)
+                                       + .012*std::sin (12037.5*angle)) + .024f*(noise.nextFloat()-.5f);
                 reference.push_back (x);
                 for (int c = 0; c < 2; ++c) block.setSample (c,i,x);
             }
@@ -100,33 +118,67 @@ void tuning (ANGProcessor& p)
         require (bank || protect > .5f,"Kuo protection missed onset");
         require (std::abs (p.engine.detected-225)<1 && p.engine.target==(bank ? 58 : 57),"Key tracking");
         require (level (signal,target)>.18 && level (signal,225)<.05,"Retuned fundamental");
-        require (std::abs (level (signal,9000)-.025)<.001 && level (signal,40*target)<.001,
-                 "9 kHz must remain untuned");
-        if (bank)
-            require (level (signal,7875)>.023 && level (signal,35*target)<.001,
-                     "Upward tuning must not cross 8 kHz");
-        else
-            require (level (signal,35*target) > level (signal,7875),"Below-ceiling harmonics must still move");
-        // Compare the complex noise residual below 4 kHz, well away from
-        // the four input tones. A Hann window prevents leakage from the
-        // fractional cycles of the test tones into the noise measurement.
-        double error = 0, power = 0;
-        for (int f = 1100; f < 4000; f += 40)
+        for (int order : {35,40,64,80})
         {
-            std::complex<double> dry {}, diff {};
-            for (size_t i = 24000; i < 48000; ++i)
-            {
-                const auto weight = .5-.5*std::cos (juce::MathConstants<double>::twoPi*double (i-24000)/24000);
-                const auto phasor = std::polar (weight,-juce::MathConstants<double>::twoPi*f*double (i)/48000);
-                const double original = reference[i-size_t (p.getLatencySamples())];
-                dry += phasor*original;
-                diff += phasor*(signal[i]-original);
-            }
-            error += std::norm (diff);
-            power += std::norm (dry);
+            const double source = level (signal,225*order);
+            const double shifted = level (signal,target*order);
+            const double amplitude = order < 64 ? .025 : .018;
+            std::cout << "Partial " << order << " residual " << source << " target " << shifted << std::endl;
+            require (source < .03*amplitude && shifted > .75*amplitude, "Full-band harmonic translation");
         }
-        std::cout << "Noise residual " << std::sqrt (error/power) << std::endl;
-        require (error < .12*power,"Broadband noise should remain aligned");
+        require (std::abs (level (signal,12037.5)-.012)<.001, "Off-grid whistle must stay dry");
+        // Compare noise-only bands to the latency-aligned original. Window
+        // the final half-second to isolate them from non-bin-centred tones.
+        for (int start : {1100,10000})
+        {
+            double error = 0, power = 0;
+            for (int f = start; f < start+2900; f += 40)
+            {
+                if (std::abs (f-12037.5)<150) continue;
+                std::complex<double> dry {}, diff {};
+                for (size_t i = 24000; i < 48000; ++i)
+                {
+                    const auto weight = .5-.5*std::cos (juce::MathConstants<double>::twoPi*double (i-24000)/24000);
+                    const auto phasor = std::polar (weight,-juce::MathConstants<double>::twoPi*f*double (i)/48000);
+                    const double original = reference[i-size_t (p.getLatencySamples())];
+                    dry += phasor*original;
+                    diff += phasor*(signal[i]-original);
+                }
+                error += std::norm (diff);
+                power += std::norm (dry);
+            }
+            std::cout << start << " Hz band noise residual " << std::sqrt (error/power) << std::endl;
+            require (error < .12*.12*power,"Broadband noise should remain aligned");
+        }
+    }
+}
+
+void verifyHostBand()
+{
+    for (const int rate : {44100,48000,96000})
+    {
+        ang::Engine engine;
+        engine.prepare (rate);
+        ang::Settings s;
+        s.pitchShift = 12;
+        s.amount = s.transient = s.phase = s.preserve = 0;
+        // The upper partial should remain at its source when the requested
+        // octave exceeds host Nyquist. No wrapped image should be audible.
+        const double upper = rate == 96000 ? 28800 : 14400;
+        const double lower = rate == 96000 ? 13500 : 9000;
+        juce::AudioBuffer<float> block (1,rate);
+        for (int i=0; i<rate; ++i)
+        {
+            const double t = juce::MathConstants<double>::twoPi*i/rate;
+            block.setSample (0,i,float (.25*std::sin (225*t)+.02*std::sin (lower*t)+.02*std::sin (upper*t)));
+        }
+        engine.process (block,s);
+        const std::vector<float> x (block.getReadPointer (0),block.getReadPointer (0)+rate);
+        const double tuned = level (x,2*lower,rate), held = level (x,upper,rate);
+        const double image = level (x,rate-2*upper,rate);
+        std::cout << rate << " Hz octave: tuned " << tuned << ", retained " << held << ", image " << image << std::endl;
+        require (tuned > .014 && level (x,lower,rate)<.003,"In-band octave shift");
+        require (held > .018 && image < .0003,"Out-of-band octave must not fold back");
     }
 }
 
@@ -593,6 +645,7 @@ int main (int argc, char** argv)
                  "Independent low and high fade widths");
         ANGProcessor p;
         tuning (p);
+        verifyHostBand();
         if (argc > 1)
         {
             std::unique_ptr<juce::AudioProcessorEditor> editor (p.createEditor());
